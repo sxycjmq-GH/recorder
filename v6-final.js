@@ -14,13 +14,22 @@
   let timeLabel=null;
   let btn=null;
 
+  // 新增：无数据监控
+  let lastDataTime=0;
+  let noDataTimer=null;
+
+  // 新增：自动切片（防止超长崩溃）
+  const MAX_SEGMENT_MS = 30*60*1000; // 30 分钟
+  let segmentStart=0;
+  let segmentTimer=null;
+
   function log(msg){
     console.log("[V6-FINAL]", new Date().toISOString(), msg);
   }
 
   async function ensureDir(){
     if(dir) return;
-    dir = await window.showDirectoryPicker();   // 不跨域，最稳定
+    dir = await window.showDirectoryPicker();
     let p = await dir.queryPermission({mode:"readwrite"});
     if(p!=="granted") p = await dir.requestPermission({mode:"readwrite"});
     if(p!=="granted") throw new Error("no permission");
@@ -67,6 +76,56 @@
     log("saved "+fn);
   }
 
+  function startNoDataWatch(){
+    lastDataTime = Date.now();
+    if(noDataTimer) clearInterval(noDataTimer);
+    noDataTimer = setInterval(async ()=>{
+      if(!running) return;
+      const now = Date.now();
+      // 10 秒无数据 → 判定假录制
+      if(now - lastDataTime > 10000){
+        log("no data for 10s, stopping to avoid fake recording");
+        await stopRec(true); // true 表示由监控触发
+      }
+    }, 2000);
+  }
+
+  function stopNoDataWatch(){
+    if(noDataTimer){
+      clearInterval(noDataTimer);
+      noDataTimer=null;
+    }
+  }
+
+  function startSegmentWatch(){
+    segmentStart = Date.now();
+    if(segmentTimer) clearInterval(segmentTimer);
+    segmentTimer = setInterval(async ()=>{
+      if(!running) return;
+      const now = Date.now();
+      if(now - segmentStart > MAX_SEGMENT_MS){
+        log("segment reached 30min, rotating file");
+        await rotateSegment();
+      }
+    }, 5000);
+  }
+
+  function stopSegmentWatch(){
+    if(segmentTimer){
+      clearInterval(segmentTimer);
+      segmentTimer=null;
+    }
+  }
+
+  async function rotateSegment(){
+    // 停止当前录制 → 保存 → 立即重新开始
+    const wasRunning = running;
+    await stopRec(false, true); // 第二个参数表示“切片”
+    if(wasRunning){
+      await startRec();
+    }
+  }
+
   async function startRec(){
     if(running) return;
 
@@ -76,6 +135,16 @@
     let v=findVideo();
     if(!v){
       log("no video element");
+      return;
+    }
+
+    // 检查视频状态，避免一开始就假录制
+    if(
+      v.readyState === 0 ||
+      v.videoWidth === 0 ||
+      v.srcObject == null
+    ){
+      log("video not ready or no stream, abort start");
       return;
     }
 
@@ -93,15 +162,24 @@
     rec.ondataavailable=e=>{
       if(e.data && e.data.size>0){
         chunks.push(e.data);
+        lastDataTime = Date.now(); // 有数据就刷新时间
       }
     };
 
-    rec.start();   // 单文件录制
+    rec.onstop = ()=>{
+      log("MediaRecorder onstop");
+    };
+
+    rec.start();
     running=true;
     start=Date.now();
+    segmentStart = Date.now();
 
     timeTimer=setInterval(updateTime,500);
     updateTime();
+
+    startNoDataWatch();
+    startSegmentWatch();
 
     btn.textContent="Recording";
     btn.style.borderColor="rgba(0,255,0,0.8)";
@@ -109,11 +187,13 @@
     log("recording started");
   }
 
-  async function stopRec(){
+  async function stopRec(fromMonitor=false, isSegmentRotate=false){
     if(!running) return;
     running=false;
 
     clearInterval(timeTimer);
+    stopNoDataWatch();
+    stopSegmentWatch();
 
     if(rec && rec.state==="recording"){
       const done = new Promise(resolve=>{
@@ -129,7 +209,13 @@
     btn.style.borderColor="rgba(255,255,255,0.6)";
     updateTime();
 
-    log("recording stopped");
+    if(isSegmentRotate){
+      log("recording stopped for segment rotation");
+    }else if(fromMonitor){
+      log("recording stopped by no-data monitor");
+    }else{
+      log("recording stopped manually");
+    }
   }
 
   function updateTime(){
@@ -146,17 +232,34 @@
     timeLabel.textContent=`${pad(m)}:${pad(s)}`;
   }
 
-  // 自动检测被踢 / 私聊 / 断流 → 自动停止录制（不刷新）
-  const observer = new MutationObserver(()=>{
+  // 自动检测被踢 / 私聊 / 断流 → 自动停止录制
+  const observer = new MutationObserver(async ()=>{
     if(!running) return;
-    const txt = document.body.innerText || "";
-    if(
+
+    const txt = (document.body.innerText || "").toLowerCase();
+    const hitText =
       txt.includes("私聊") ||
       txt.includes("专属") ||
       txt.includes("已退出") ||
-      txt.toLowerCase().includes("disconnected")
-    ){
-      stopRec();
+      txt.includes("disconnected");
+
+    let v = findVideo();
+    let videoBroken = false;
+    if(v){
+      if(
+        v.readyState === 0 ||
+        v.videoWidth === 0 ||
+        v.srcObject == null
+      ){
+        videoBroken = true;
+      }
+    }else{
+      videoBroken = true;
+    }
+
+    if(hitText || videoBroken){
+      log("detected private/exit/disconnect or broken video, stopping");
+      await stopRec(true);
     }
   });
   observer.observe(document.body,{childList:true,subtree:true});
