@@ -14,12 +14,12 @@
   let timeLabel=null;
   let btn=null;
 
-  // 新增：无数据监控
+  // 无数据监控
   let lastDataTime=0;
   let noDataTimer=null;
 
-  // 新增：自动切片（防止超长崩溃）
-  const MAX_SEGMENT_MS = 30*60*1000; // 30 分钟
+  // 强制切片（防止长时崩溃）
+  const MAX_SEGMENT_MS = 20*60*1000; // ★ 20 分钟硬切片
   let segmentStart=0;
   let segmentTimer=null;
 
@@ -85,7 +85,7 @@
       // 10 秒无数据 → 判定假录制
       if(now - lastDataTime > 10000){
         log("no data for 10s, stopping to avoid fake recording");
-        await stopRec(true); // true 表示由监控触发
+        await stopRec(true); // 监控触发
       }
     }, 2000);
   }
@@ -104,7 +104,7 @@
       if(!running) return;
       const now = Date.now();
       if(now - segmentStart > MAX_SEGMENT_MS){
-        log("segment reached 30min, rotating file");
+        log("segment reached 20min, rotating file");
         await rotateSegment();
       }
     }, 5000);
@@ -118,11 +118,10 @@
   }
 
   async function rotateSegment(){
-    // 停止当前录制 → 保存 → 立即重新开始
     const wasRunning = running;
-    await stopRec(false, true); // 第二个参数表示“切片”
+    await stopRec(false, true); // 切片停止
     if(wasRunning){
-      await startRec();
+      await startRec(); // 立即重启录制
     }
   }
 
@@ -138,7 +137,7 @@
       return;
     }
 
-    // 检查视频状态，避免一开始就假录制
+    // 避免一开始就假录
     if(
       v.readyState === 0 ||
       v.videoWidth === 0 ||
@@ -158,11 +157,13 @@
       return;
     }
 
+    chunks = []; // ★ 每次开始录制前清空分片，防止残留
     rec=new MediaRecorder(s,{mimeType:"video/webm;codecs=vp9"});
+
     rec.ondataavailable=e=>{
       if(e.data && e.data.size>0){
         chunks.push(e.data);
-        lastDataTime = Date.now(); // 有数据就刷新时间
+        lastDataTime = Date.now();
       }
     };
 
@@ -199,7 +200,12 @@
       const done = new Promise(resolve=>{
         rec.onstop = resolve;
       });
-      rec.stop();
+      try{
+        rec.stop();
+      }catch(e){
+        log("rec.stop error: "+e);
+        resolve();
+      }
       await done;
     }
 
@@ -216,6 +222,8 @@
     }else{
       log("recording stopped manually");
     }
+
+    rec = null; // ★ 确保下次重新创建干净实例
   }
 
   function updateTime(){
